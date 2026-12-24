@@ -1,0 +1,61 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Install what the Linux window needs
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 xvfb
+      - run: go vet .
+      - name: Test on Linux
+        if: runner.os == 'Linux'
+        run: xvfb-run -a go test -race -v .
+      - name: Test on Windows
+        if: runner.os == 'Windows'
+        run: go test -v .
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # to publish a release
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: ./build.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: PC-X-Ray
+          path: |
+            dist/PC-X-Ray-Windows.zip
+            dist/PC-X-Ray-Linux.tar.gz
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+          --title "PC X-Ray ${GITHUB_REF_NAME#v}"
+          dist/PC-X-Ray-Windows.zip dist/PC-X-Ray-Linux.tar.gz
