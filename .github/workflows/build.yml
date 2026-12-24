@@ -51,11 +51,15 @@ jobs:
           path: |
             dist/PC-X-Ray-Windows.zip
             dist/PC-X-Ray-Linux.tar.gz
-      - name: Publish the release
+      - name: Add the downloads to the release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
-          --title "PC X-Ray ${GITHUB_REF_NAME#v}"
-          dist/PC-X-Ray-Windows.zip dist/PC-X-Ray-Linux.tar.gz
+        # A release made on the website already exists by now and only needs the files.
+        run: |
+          files="dist/PC-X-Ray-Windows.zip dist/PC-X-Ray-Linux.tar.gz"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" $files --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" $files --verify-tag --generate-notes --title "PC X-Ray ${GITHUB_REF_NAME#v}"
+          fi

@@ -58,7 +58,7 @@ go test .
 | `scan.go` | Marks, last checks and moving files |
 | `platform_*.go`, `window*.go` | What differs between Windows and Linux |
 
-To publish a version, push a tag such as `v1.1`. GitHub tests it on Windows and Linux, builds both downloads and puts them on the Releases page.
+To publish a version, make a new release on GitHub with a tag such as `v1.1`. GitHub tests it on Windows and Linux, builds both downloads and adds them to the release a few minutes later.
 
 ## License
 
