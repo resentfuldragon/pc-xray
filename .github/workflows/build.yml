@@ -1,13 +1,31 @@
 name: Build
 
+# Tests every change. For a version tag (v1.2.0) it also builds the installers, tries
+# them, and adds them to the GitHub Release for that tag. Run it by hand from the
+# Actions tab to build them for any branch, or give a tag to (re)publish that release.
 on:
   push:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish, such as v1.2.0 (leave empty to only build)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
+
+env:
+  # The tag being published, or empty when nothing is published.
+  RELEASE_TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
+  SOURCE_REF: ${{ inputs.tag || github.ref }}
+
+concurrency:
+  group: build-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
 
 jobs:
   test:
@@ -19,6 +37,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE_REF }}
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -33,33 +53,151 @@ jobs:
         if: runner.os == 'Windows'
         run: go test -v .
 
-  build:
+  linux:
+    name: Build and try the Linux packages
     needs: test
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: write # to publish a release
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE_REF }}
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - run: ./build.sh
+      - name: Read the version
+        id: version
+        run: |
+          version=$(sed -n 's/^const version = "\(.*\)"/\1/p' main.go)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Version $version"
+          if [ -n "$RELEASE_TAG" ] && [ "$RELEASE_TAG" != "v$version" ]; then
+            echo "::error::The tag $RELEASE_TAG does not match the version in main.go ($version). Bump main.go and winres/winres.json first."
+            exit 1
+          fi
+      - name: Get the packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zip dpkg-dev libwebkit2gtk-4.1-0 xvfb
+          mkdir -p "$RUNNER_TEMP/tools"
+          cd "$RUNNER_TEMP/tools"
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          curl -fsSL -o runtime https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64
+          chmod +x appimagetool
+      - name: Build
+        run: ./build.sh
+      - name: Make the .deb and the AppImage
+        run: APPIMAGETOOL="$RUNNER_TEMP/tools/appimagetool" RUNTIME="$RUNNER_TEMP/tools/runtime" packaging/linux/package.sh
+      - name: Try the .deb
+        run: |
+          sudo apt-get install -y ./dist/pc-xray-linux-amd64.deb
+          test -x /usr/bin/pc-xray
+          test -f /usr/share/applications/pc-xray.desktop
+          test -f /usr/share/icons/hicolor/scalable/apps/pc-xray.svg
+          packaging/linux/smoke-test.sh "${{ steps.version.outputs.version }}" pc-xray
+          # Start it the normal way on a virtual screen and check the window stays open.
+          xvfb-run -a sh -c 'pc-xray & sleep 10; pgrep -fx "/usr/bin/pc-xray -window"; s=$?; pkill -x pc-xray; exit $s'
+          sudo apt-get remove -y pc-xray
+          test ! -e /usr/bin/pc-xray
+      - name: Try the AppImage and the tar.gz, without sudo
+        run: |
+          # Runners have no FUSE, so the AppImage unpacks itself to run here.
+          APPIMAGE_EXTRACT_AND_RUN=1 PORT=47232 packaging/linux/smoke-test.sh "${{ steps.version.outputs.version }}" dist/PCXRay-Linux-x86_64.AppImage
+          grep -q "Exec=\"$PWD/dist/PCXRay-Linux-x86_64.AppImage\"" ~/.local/share/applications/pc-xray-appimage.desktop
+          APPIMAGE_EXTRACT_AND_RUN=1 dist/PCXRay-Linux-x86_64.AppImage --remove
+          test ! -e ~/.local/share/applications/pc-xray-appimage.desktop
+          tmp=$(mktemp -d)
+          tar -C "$tmp" -xzf dist/PC-X-Ray-Linux.tar.gz
+          "$tmp/pc-xray/install.sh"
+          PORT=47233 packaging/linux/smoke-test.sh "${{ steps.version.outputs.version }}" ~/.local/bin/pc-xray
+          "$tmp/pc-xray/install.sh" --remove
       - uses: actions/upload-artifact@v7
         with:
-          name: PC-X-Ray
+          name: linux
+          if-no-files-found: error
           path: |
-            dist/PC-X-Ray-Windows.zip
+            dist/pc-xray-linux-amd64.deb
+            dist/PCXRay-Linux-x86_64.AppImage
             dist/PC-X-Ray-Linux.tar.gz
+            dist/PC-X-Ray-Windows.zip
+            dist/PC X-Ray.exe
+
+  windows:
+    name: Build and try the Windows installer
+    needs: linux
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE_REF }}
+      - uses: actions/download-artifact@v7
+        with:
+          name: linux
+          path: dist
+      - name: Get Inno Setup and Microsoft's WebView2 bootstrapper
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; if ($LASTEXITCODE) { exit 1 } }
+          if (-not (Test-Path $iscc)) { throw "Inno Setup is missing" }
+          Add-Content $env:GITHUB_ENV "ISCC=$iscc"
+          # Microsoft's small "Evergreen Bootstrapper", which they allow apps to ship.
+          Invoke-WebRequest -UseBasicParsing -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile dist\MicrosoftEdgeWebview2Setup.exe
+          $sig = Get-AuthenticodeSignature dist\MicrosoftEdgeWebview2Setup.exe
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft') { throw "The WebView2 bootstrapper is not signed by Microsoft" }
+
+      # ---- Code signing goes here (not set up: there is no certificate yet) --------
+      # Once there is one, add it as repository secrets and sign "dist\PC X-Ray.exe"
+      # here, before it is packed, for example:
+      #   signtool sign /fd sha256 /tr http://timestamp.digicert.com /td sha256 /f cert.pfx /p $env:CERT_PASSWORD "dist\PC X-Ray.exe"
+      # and pass /Ssigntool=... to ISCC below (see SignTool in packaging/windows/pc-xray.iss)
+      # so the installer and uninstaller are signed as well.
+      # -------------------------------------------------------------------------------
+
+      - name: Make the installer
+        shell: pwsh
+        run: |
+          & $env:ISCC /Qp "/DAppVersion=${{ needs.linux.outputs.version }}" packaging\windows\pc-xray.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-Item dist\PCXRay-Setup-Windows-x64.exe
+      - name: Try the installer (install, run, uninstall)
+        shell: pwsh
+        run: packaging\windows\smoke-test.ps1 -Setup dist\PCXRay-Setup-Windows-x64.exe -Version "${{ needs.linux.outputs.version }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          if-no-files-found: error
+          path: dist/PCXRay-Setup-Windows-x64.exe
+
+  release:
+    name: Publish the release
+    needs: [linux, windows]
+    if: inputs.tag != '' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # to publish a release
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
       - name: Add the downloads to the release
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        # A release made on the website already exists by now and only needs the files.
+          GH_REPO: ${{ github.repository }}
+        # The download links on the website use these names without a version, through
+        # https://github.com/<owner>/<repo>/releases/latest/download/<name>, so keep them.
         run: |
-          files="dist/PC-X-Ray-Windows.zip dist/PC-X-Ray-Linux.tar.gz"
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" $files --clobber
+          cd dist
+          files="PCXRay-Setup-Windows-x64.exe pc-xray-linux-amd64.deb PCXRay-Linux-x86_64.AppImage PC-X-Ray-Windows.zip PC-X-Ray-Linux.tar.gz"
+          sha256sum $files > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" $files SHA256SUMS.txt --clobber
           else
-            gh release create "$GITHUB_REF_NAME" $files --verify-tag --generate-notes --title "PC X-Ray ${GITHUB_REF_NAME#v}"
+            gh release create "$RELEASE_TAG" $files SHA256SUMS.txt --verify-tag --generate-notes --latest --title "PC X-Ray ${RELEASE_TAG#v}"
           fi
