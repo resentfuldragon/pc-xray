@@ -1,0 +1,23 @@
+#!/bin/sh
+# Starts PC X-Ray from inside the AppImage. The first start also adds it to your
+# app menu, for your user only; run the AppImage with --remove to take that away.
+here="$(dirname "$(readlink -f "$0")")"
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+menu="$data/applications/pc-xray-appimage.desktop"
+icon="$data/icons/hicolor/scalable/apps/pc-xray.svg"
+
+if [ "$1" = "--remove" ]; then
+  rm -f "$menu"
+  [ -e "$data/applications/pc-xray.desktop" ] || [ -e /usr/share/applications/pc-xray.desktop ] || rm -f "$icon"
+  echo "PC X-Ray has been taken out of your app menu. Delete the AppImage file to finish."
+  exit 0
+fi
+
+if [ -n "$APPIMAGE" ] && [ -n "$HOME" ] && ! grep -qsF "Exec=\"$APPIMAGE\"" "$menu"; then
+  mkdir -p "$(dirname "$menu")" "$(dirname "$icon")" 2>/dev/null &&
+    cp "$here/pc-xray.svg" "$icon" 2>/dev/null &&
+    sed "s|^Exec=.*|Exec=\"$APPIMAGE\"|; s|^TryExec=.*||" "$here/pc-xray.desktop" >"$menu" 2>/dev/null || true
+  command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q "$data/applications" 2>/dev/null || true
+fi
+
+exec "$here/usr/bin/pc-xray" "$@"

@@ -8,7 +8,7 @@ import (
 	"os"
 )
 
-const version = "1.1"
+const version = "1.2.0"
 
 func main() {
 	serve := flag.String("serve", "", "only run the engine on this address and print its URL")

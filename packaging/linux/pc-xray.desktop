@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=PC X-Ray
+GenericName=Disk Usage Analyzer
+Comment=See what fills your disk, find duplicates and blurry photos
+Exec=pc-xray
+Icon=pc-xray
+Terminal=false
+Categories=Utility;FileTools;
+Keywords=disk;space;duplicates;photos;blurry;cleanup;
+StartupWMClass=pc-xray
